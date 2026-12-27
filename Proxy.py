@@ -15,7 +15,7 @@ import requests
 app = Flask(__name__)
 
 PORT = int(os.environ.get("PORT", 5000))
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 PROXY_PIN = os.environ.get("PROXY_PIN", "").strip()
 
 MAX_SESSIONS = 40
@@ -603,7 +603,7 @@ def proxy_ai():
     question = (data.get("question") or "").strip()
     page_text = (data.get("page_text") or "")[:12000]
     page_url = data.get("page_url") or ""
-    api_key = (data.get("api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    api_key = (os.environ.get("GEMINI_API_KEY") or data.get("api_key") or "").strip()
 
     if not question:
         return jsonify({"error": "يرجى كتابة سؤال."}), 400
@@ -701,10 +701,23 @@ def view_frame():
     .btn-reset {{ background: #64748b; }}
     .status {{ font-size: 12px; padding: 4px 10px; background: #0f172a; color: #86efac; display: flex; justify-content: space-between; align-items: center; }}
     .status.escaped {{ background: #7f1d1d; color: #fecaca; }}
-    .main {{ display: flex; flex: 1; min-height: 0; position: relative; }}
-    iframe {{ flex: 1; width: 100%; height: 100%; border: 3px solid #1a73e8; background: #fff; }}
-    .sidebar {{ width: 330px; max-width: 90vw; background: #fff; border-right: 1px solid #cbd5e1; display: none; flex-direction: column; }}
+    .main {{ display: flex; flex: 1; min-height: 0; position: relative; overflow: hidden; }}
+    iframe {{ flex: 1; width: 100%; height: 100%; min-width: 0; border: 3px solid #1a73e8; background: #fff; }}
+    .sidebar {{ position: absolute; z-index: 50; top: 0; bottom: 0; right: 0; width: min(90vw, 360px); max-width: 100%; min-height: 0; background: #fff; border-left: 1px solid #cbd5e1; display: none; flex-direction: column; box-shadow: 0 8px 28px rgba(0,0,0,.24); }}
     .sidebar.open {{ display: flex; }}
+    .sb-msgs {{ flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }}
+    .sb-foot {{ flex: 0 0 auto; padding-bottom: max(8px, env(safe-area-inset-bottom)); }}
+    .sb-foot input {{ min-width: 0; width: 100%; }}
+    @media (max-width: 600px) {{
+      .topbar {{ flex-wrap: nowrap; gap: 5px; padding: 7px; }}
+      .topbar form {{ min-width: 0; }}
+      .topbar input {{ min-width: 0; width: 100%; }}
+      .btn {{ padding: 8px 9px; white-space: nowrap; }}
+      .sidebar {{ width: min(94vw, 390px); }}
+      .sb-foot {{ padding: 10px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }}
+      .sb-foot input {{ font-size: 16px; }}
+      .sb-foot button {{ flex: 0 0 auto; }}
+    }}
     .sb-head {{ padding: 10px 12px; background: #1a73e8; color: #fff; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }}
     .sb-key {{ padding: 8px 10px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; display: flex; gap: 6px; }}
     .sb-key input {{ flex: 1; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; direction: ltr; }}
@@ -842,12 +855,16 @@ def view_frame():
         api_key: key
       }})
     }})
-    .then(function(r) {{ return r.json(); }})
+    .then(async function(r) {{
+      var data = await r.json().catch(function() {{ return {{}}; }});
+      if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      return data;
+    }})
     .then(function(data) {{
       loading.textContent = 'المساعد: ' + (data.answer || data.error || 'لا توجد إجابة');
     }})
-    .catch(function() {{
-      loading.textContent = 'المساعد: تعذر الاتصال بالخادم.';
+    .catch(function(err) {{
+      loading.textContent = 'المساعد: ' + (err.message || 'تعذر الاتصال بالخادم.');
     }})
     .finally(function() {{
       busy = false;
