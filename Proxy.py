@@ -512,7 +512,7 @@ def rewrite_tag_attrs(fragment, current_prefix, real_url=None):
     )
     # Rewrite inline style attributes, not only external stylesheets.
     block = re.sub(
-        r"\bstyle\s*=\s*(['"])(.*?)\1",
+        r"\bstyle\s*=\s*([\"'])(.*?)\1",
         lambda m: "style=" + m.group(1) + rewrite_css(m.group(2), current_prefix, real_url) + m.group(1),
         fragment, flags=re.IGNORECASE | re.DOTALL
     )
