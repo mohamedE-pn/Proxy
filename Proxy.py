@@ -12,10 +12,16 @@ from urllib.parse import quote, urljoin, urlparse
 from flask import Flask, Response, jsonify, redirect, request, stream_with_context
 import requests
 
+try:
+    from pyngrok import ngrok
+except ImportError:
+    ngrok = None
+
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024
 
 PORT = int(os.environ.get("PORT", 5000))
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 PROXY_PIN = os.environ.get("PROXY_PIN", "").strip()
 
 MAX_SESSIONS = 40
@@ -603,18 +609,29 @@ def proxy_ai():
     question = (data.get("question") or "").strip()
     page_text = (data.get("page_text") or "")[:12000]
     page_url = data.get("page_url") or ""
-    api_key = (os.environ.get("GEMINI_API_KEY") or data.get("api_key") or "").strip()
+    page_images = data.get("page_images") or []
+    api_key = (data.get("api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
 
     if not question:
         return jsonify({"error": "يرجى كتابة سؤال."}), 400
     if not api_key:
         return jsonify({"error": "يرجى إدخال مفتاح Gemini API."}), 400
 
+    if not page_text.strip() and not page_images:
+        return jsonify({"error": "لم أستطع قراءة نص أو صور من الصفحة المعروضة."}), 422
+
     prompt = (
-        "أنت مساعد ذكي يساعد المستخدم على فهم محتوى صفحة الويب التي يتصفحها والإجابة عن استفساراته عنها.\n"
-        f"رابط الصفحة: {page_url}\n"
-        f"محتوى الصفحة:\n{page_text}\n\n"
-        f"سؤال المستخدم:\n{question}"
+        "أنت محرك إجابة مدمج داخل بروكسي متصفح. النص التالي مأخوذ من الصفحة المفتوحة أمام المستخدم. "
+        "استخرج السؤال أو الأسئلة والتمارين الظاهرة في الصفحة وأجب عنها مباشرة وباختصار وبنفس ترتيبها. "
+        "إذا كانت الصفحة تحتوي سؤالاً واحداً فأعطِ إجابته فقط مع سبب قصير عند الحاجة. "
+        "إذا لم تجد أي سؤال واضح، قل: لم أجد سؤالاً واضحاً في الصفحة الحالية. "
+        "افحص الصور المرفقة بعناية؛ فقد تكون الأسئلة مكتوبة داخل صور أو لقطات شاشة أو أوراق امتحان. "
+        "اقرأ النص داخل الصور وحل كل سؤال ظاهر، حتى لو لم يظهر في النص المستخرج من الصفحة. "
+        "اجمع بين النص والصور ولا تتجاهل الرسومات والجداول والاختيارات. "
+        "لا تخترع أسئلة أو معلومات غير موجودة. أجب بالعربية وبصياغة قصيرة مناسبة لإشعار منبثق.\\n"
+        f"رابط الصفحة الحالية: {page_url}\\n"
+        f"النص المستخرج من الصفحة الحالية:\\n{page_text}\\n\\n"
+        f"المهمة: {question}"
     )
 
     url = (
@@ -622,7 +639,31 @@ def proxy_ai():
         f"{GEMINI_MODEL}:generateContent?key={api_key}"
     )
     try:
-        r = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=30)
+        gemini_parts = [{"text": prompt}]
+        accepted_images = 0
+        for image_item in page_images[:8]:
+            if not isinstance(image_item, dict):
+                continue
+            image_data = (image_item.get("data") or "").strip()
+            mime_type = (image_item.get("mime_type") or "image/jpeg").strip()
+            if mime_type not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+                continue
+            if not image_data or len(image_data) > 2_000_000:
+                continue
+            gemini_parts.append({
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": image_data
+                }
+            })
+            accepted_images += 1
+
+        if accepted_images:
+            prompt += f"\\nعدد الصور المرفقة التي يجب فحصها: {accepted_images}."
+            gemini_parts[0] = {"text": prompt}
+
+        payload = {"contents": [{"parts": gemini_parts}]}
+        r = requests.post(url, json=payload, timeout=60)
         if r.status_code != 200:
             try:
                 err_msg = r.json().get("error", {}).get("message", r.text[:250])
@@ -701,23 +742,10 @@ def view_frame():
     .btn-reset {{ background: #64748b; }}
     .status {{ font-size: 12px; padding: 4px 10px; background: #0f172a; color: #86efac; display: flex; justify-content: space-between; align-items: center; }}
     .status.escaped {{ background: #7f1d1d; color: #fecaca; }}
-    .main {{ display: flex; flex: 1; min-height: 0; position: relative; overflow: hidden; }}
-    iframe {{ flex: 1; width: 100%; height: 100%; min-width: 0; border: 3px solid #1a73e8; background: #fff; }}
-    .sidebar {{ position: absolute; z-index: 50; top: 0; bottom: 0; right: 0; width: min(90vw, 360px); max-width: 100%; min-height: 0; background: #fff; border-left: 1px solid #cbd5e1; display: none; flex-direction: column; box-shadow: 0 8px 28px rgba(0,0,0,.24); }}
+    .main {{ display: flex; flex: 1; min-height: 0; position: relative; }}
+    iframe {{ flex: 1; width: 100%; height: 100%; border: 3px solid #1a73e8; background: #fff; }}
+    .sidebar {{ width: 330px; max-width: 90vw; background: #fff; border-right: 1px solid #cbd5e1; display: none; flex-direction: column; }}
     .sidebar.open {{ display: flex; }}
-    .sb-msgs {{ flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }}
-    .sb-foot {{ flex: 0 0 auto; padding-bottom: max(8px, env(safe-area-inset-bottom)); }}
-    .sb-foot input {{ min-width: 0; width: 100%; }}
-    @media (max-width: 600px) {{
-      .topbar {{ flex-wrap: nowrap; gap: 5px; padding: 7px; }}
-      .topbar form {{ min-width: 0; }}
-      .topbar input {{ min-width: 0; width: 100%; }}
-      .btn {{ padding: 8px 9px; white-space: nowrap; }}
-      .sidebar {{ width: min(94vw, 390px); }}
-      .sb-foot {{ padding: 10px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }}
-      .sb-foot input {{ font-size: 16px; }}
-      .sb-foot button {{ flex: 0 0 auto; }}
-    }}
     .sb-head {{ padding: 10px 12px; background: #1a73e8; color: #fff; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }}
     .sb-key {{ padding: 8px 10px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; display: flex; gap: 6px; }}
     .sb-key input {{ flex: 1; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; direction: ltr; }}
@@ -729,6 +757,80 @@ def view_frame():
     .msg {{ margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }}
     .msg.user {{ background: #e0f2fe; }}
     .msg.bot {{ background: #f1f5f9; }}
+
+    .page-ai-dock {{ position: fixed; left: 0; right: 0; bottom: 0; z-index: 90000; display: flex; justify-content: center; padding: 9px 12px calc(9px + env(safe-area-inset-bottom, 0px)); pointer-events: none; }}
+    .page-ai-btn {{ pointer-events: auto; width: min(560px, 100%); min-height: 48px; border: 0; border-radius: 14px; background: linear-gradient(135deg,#2563eb,#7c3aed); color: #fff; font-size: 15px; font-weight: 700; box-shadow: 0 5px 22px rgba(37,99,235,.32); cursor: pointer; }}
+    .page-ai-btn:disabled {{ opacity: .65; cursor: wait; }}
+    .page-ai-toast {{ position: fixed; left: 12px; right: 12px; bottom: 76px; z-index: 100000; max-width: 720px; margin: 0 auto; padding: 13px 15px; border-radius: 14px; background: #111827; color: #fff; box-shadow: 0 8px 30px rgba(0,0,0,.28); font-size: 14px; line-height: 1.65; direction: rtl; white-space: pre-wrap; display: none; max-height: 42vh; overflow: auto; }}
+    .page-ai-toast.show {{ display: block; }}
+    .page-ai-toast.error {{ background: #7f1d1d; }}
+
+    body {{ padding-bottom: 68px; }}
+    @media (max-width: 700px) {{ .page-ai-dock {{ padding-left: 12px; padding-right: 12px; }} }}
+
+
+    /* إصلاح لوحة مساعد Gemini على شاشات الهواتف */
+    @media (max-width: 700px) {{
+      .app {{ height: 100vh; height: 100dvh; }}
+      .main {{ position: relative; min-height: 0; overflow: hidden; }}
+      .sidebar,
+      .sidebar.open {{
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        width: 100%;
+        max-width: none;
+        height: 100vh;
+        height: 100dvh;
+        min-height: 0;
+        border: 0;
+        display: none;
+        flex-direction: column;
+        background: #fff;
+        overflow: hidden;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }}
+      .sidebar.open {{ display: flex; }}
+      .sb-head {{ flex: 0 0 auto; min-height: 48px; }}
+      .sb-key {{ flex: 0 0 auto; min-width: 0; }}
+      .sb-key input {{ min-width: 0; width: 0; font-size: 16px; }}
+      .sb-msgs {{
+        display: block;
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }}
+      .sb-foot {{
+        display: flex;
+        flex: 0 0 auto;
+        width: 100%;
+        min-width: 0;
+        padding: 10px;
+        padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+        background: #fff;
+        position: relative;
+        z-index: 2;
+      }}
+      .sb-foot input {{
+        display: block;
+        flex: 1 1 0;
+        width: 0;
+        min-width: 0;
+        height: 44px;
+        font-size: 16px;
+        direction: rtl;
+        -webkit-appearance: none;
+      }}
+      .sb-foot button {{
+        display: block;
+        flex: 0 0 auto;
+        min-width: 64px;
+        min-height: 44px;
+        white-space: nowrap;
+      }}
+    }}
+
   </style>
 </head>
 <body>
@@ -766,6 +868,8 @@ def view_frame():
     <iframe id="pxFrame" src="/go?url={encoded}" sandbox="allow-forms allow-scripts allow-same-origin allow-popups allow-modals allow-downloads"></iframe>
   </div>
 </div>
+<div id="pageAiToast" class="page-ai-toast" role="status" aria-live="polite"></div>
+<div class="page-ai-dock"><button id="pageAiBtn" class="page-ai-btn" type="button" onclick="analyzeCurrentPage()">✨ حلّل الصفحة وأجب عن أسئلتها بالذكاء الاصطناعي</button></div>
 
 <script>
   var frame = document.getElementById('pxFrame');
@@ -778,6 +882,7 @@ def view_frame():
   var msgs = document.getElementById('msgs');
   var qInput = document.getElementById('qInput');
   var askBtn = document.getElementById('askBtn');
+  var pageAiBtn = document.getElementById('pageAiBtn');
   var busy = false;
 
   try {{
@@ -822,54 +927,163 @@ def view_frame():
     return d;
   }}
 
-  function askAi() {{
+  var pageAiToast = document.getElementById('pageAiToast');
+  var pageAiToastTimer = null;
+
+  function showPageAiToast(message, isError) {{
+    pageAiToast.textContent = message;
+    pageAiToast.classList.toggle('error', !!isError);
+    pageAiToast.classList.add('show');
+    if (pageAiToastTimer) clearTimeout(pageAiToastTimer);
+    pageAiToastTimer = setTimeout(function() {{
+      pageAiToast.classList.remove('show');
+    }}, isError ? 10000 : 16000);
+  }}
+
+  function readProxiedPage() {{
+    var doc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
+    if (!doc || !doc.body) throw new Error('الصفحة لم تكتمل بعد. انتظر تحميلها ثم اضغط مرة أخرى.');
+    var chunks = [];
+    var bodyText = (doc.body.innerText || doc.body.textContent || '').trim();
+    if (bodyText) chunks.push(bodyText);
+
+    var nodes = doc.querySelectorAll('input, textarea, select, img, [aria-label], [title]');
+    for (var i = 0; i < nodes.length && i < 250; i++) {{
+      var el = nodes[i], tag = (el.tagName || '').toLowerCase(), value = '';
+      if (tag === 'input' || tag === 'textarea') value = el.value || el.placeholder || '';
+      else if (tag === 'select') value = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex].text : '';
+      else value = el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+      if (value && value.trim()) chunks.push(value.trim());
+    }}
+
+    var nested = doc.querySelectorAll('iframe');
+    for (var j = 0; j < nested.length && j < 8; j++) {{
+      try {{
+        var nd = nested[j].contentDocument;
+        if (nd && nd.body) {{
+          var nestedText = (nd.body.innerText || nd.body.textContent || '').trim();
+          if (nestedText) chunks.push(nestedText);
+        }}
+      }} catch (e) {{}}
+    }}
+
+    var text = chunks.join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+    // صفحات الأسئلة المصورة قد لا تحتوي على نص HTML؛ نسمح بمتابعة التقاط الصور.
+    return {{
+      text: text.slice(0, 20000),
+      url: (frame.contentWindow && frame.contentWindow._pxRealUrl) || frame.src || ''
+    }};
+  }}
+
+  function extractPageImages(doc) {{
+    return new Promise(async function(resolve) {{
+      var results = [];
+      var imgs = Array.prototype.slice.call(doc.querySelectorAll('img'));
+      imgs = imgs.filter(function(img) {{
+        var rect = img.getBoundingClientRect();
+        return (img.complete && img.naturalWidth > 0) ||
+               (rect.width > 30 && rect.height > 30);
+      }}).slice(0, 8);
+
+      for (var i = 0; i < imgs.length; i++) {{
+        try {{
+          var img = imgs[i];
+          if (!img.complete || !img.naturalWidth) {{
+            await new Promise(function(done) {{
+              var timer = setTimeout(done, 1800);
+              img.addEventListener('load', function() {{ clearTimeout(timer); done(); }}, {{once:true}});
+              img.addEventListener('error', function() {{ clearTimeout(timer); done(); }}, {{once:true}});
+            }});
+          }}
+          if (!img.naturalWidth || !img.naturalHeight) continue;
+
+          var maxSide = 1500;
+          var scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+          var canvas = doc.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          var ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          var dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+          var base64 = dataUrl.split(',')[1] || '';
+          if (base64 && base64.length <= 1900000) {{
+            results.push({{mime_type: 'image/jpeg', data: base64}});
+          }}
+        }} catch (e) {{
+          // Some protected/cross-origin images cannot be exported from the page.
+        }}
+      }}
+      resolve(results);
+    }});
+  }}
+
+  function analyzeCurrentPage() {{
     if (busy) return;
-    var q = qInput.value.trim();
-    var key = apiKeyInput.value.trim();
-    if (!q) return;
+    var page;
+    var pageDoc;
+    try {{
+      page = readProxiedPage();
+      pageDoc = frame.contentDocument || frame.contentWindow.document;
+    }} catch (e) {{ showPageAiToast(e.message || 'تعذرت قراءة الصفحة الحالية.', true); return; }}
+
+    var key = (apiKeyInput && apiKeyInput.value || '').trim();
     try {{ if (key) localStorage.setItem('_px_gemini_key', key); }} catch (e) {{}}
 
+    busy = true;
+    pageAiBtn.disabled = true;
+    pageAiBtn.textContent = '⏳ جاري تحليل الصفحة...';
+    showPageAiToast('جاري قراءة النصوص والصور واستخراج الأسئلة...', false);
+
+    extractPageImages(pageDoc).then(function(images) {{
+      showPageAiToast('تم التقاط ' + images.length + ' صورة. جاري تحليل الصفحة والإجابة...', false);
+      return fetch('/proxy-ai', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          question: 'استخرج الأسئلة الموجودة في نص الصفحة وصورها، ثم أجب عنها مباشرة بإجابات قصيرة.',
+          page_text: page.text,
+          page_images: images,
+          page_url: page.url,
+          api_key: key
+        }})
+      }});
+    }})
+    .then(function(r) {{
+      return r.json().then(function(data) {{
+        if (!r.ok) throw new Error(data.error || ('خطأ HTTP ' + r.status));
+        return data;
+      }});
+    }})
+    .then(function(data) {{ showPageAiToast(data.answer || 'لم يصل رد من Gemini.', false); }})
+    .catch(function(err) {{ showPageAiToast(err.message || 'تعذر الاتصال بخدمة الذكاء الاصطناعي.', true); }})
+    .finally(function() {{
+      busy = false;
+      pageAiBtn.disabled = false;
+      pageAiBtn.textContent = '✨ حلّل الصفحة وأجب عن أسئلتها بالذكاء الاصطناعي';
+    }});
+  }}
+
+  function askAi() {{
+    if (busy) return;
+    var q = qInput.value.trim(), key = apiKeyInput.value.trim();
+    if (!q) return;
+    try {{ if (key) localStorage.setItem('_px_gemini_key', key); }} catch (e) {{}}
+    var page = {{text: '', url: ''}};
+    try {{ page = readProxiedPage(); }} catch (e) {{}}
     busy = true;
     askBtn.disabled = true;
     qInput.value = '';
     addMsg('user', 'أنت', q);
     var loading = addMsg('bot', 'المساعد', 'جاري التفكير...');
-
-    var pageText = '';
-    var pageUrl = '';
-    try {{
-      pageText = frame.contentDocument.body ? (frame.contentDocument.body.innerText || '') : '';
-      pageUrl = frame.contentWindow._pxRealUrl || frame.contentWindow.location.href;
-    }} catch (e) {{
-      pageText = '';
-      pageUrl = 'خارج النطاق';
-    }}
-
     fetch('/proxy-ai', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{
-        question: q,
-        page_text: pageText,
-        page_url: pageUrl,
-        api_key: key
-      }})
+      body: JSON.stringify({{question: q, page_text: page.text, page_url: page.url, api_key: key}})
     }})
-    .then(async function(r) {{
-      var data = await r.json().catch(function() {{ return {{}}; }});
-      if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
-      return data;
-    }})
-    .then(function(data) {{
-      loading.textContent = 'المساعد: ' + (data.answer || data.error || 'لا توجد إجابة');
-    }})
-    .catch(function(err) {{
-      loading.textContent = 'المساعد: ' + (err.message || 'تعذر الاتصال بالخادم.');
-    }})
-    .finally(function() {{
-      busy = false;
-      askBtn.disabled = false;
-    }});
+    .then(function(r) {{ return r.json().then(function(data) {{ if (!r.ok) throw new Error(data.error || 'فشل الطلب'); return data; }}); }})
+    .then(function(data) {{ loading.textContent = 'المساعد: ' + (data.answer || 'لا توجد إجابة'); }})
+    .catch(function(err) {{ loading.textContent = 'المساعد: ' + (err.message || 'تعذر الاتصال بالخادم.'); }})
+    .finally(function() {{ busy = false; askBtn.disabled = false; }});
   }}
 
   qInput.addEventListener('keydown', function(e) {{
@@ -1073,12 +1287,56 @@ def fallback_root(path):
 
 if __name__ == "__main__":
     ips = get_local_ips()
+    tunnel = None
+
     print("=" * 54)
     print("Path-Based Web Proxy v4 + Side AI is running!")
     print(f"On this phone:    http://127.0.0.1:{PORT}/proxy-home")
     for ip in ips:
-        print(f"On other devices: http://{ip}:{PORT}/proxy-home")
+        print(f"On other devices on the same Wi-Fi: http://{ip}:{PORT}/proxy-home")
+
+    # Start a public HTTPS tunnel when pyngrok and an account token are available.
+    ngrok_token = (os.environ.get("NGROK_AUTHTOKEN") or "").strip()
+    if ngrok is not None:
+        if not ngrok_token:
+            try:
+                ngrok_token = input("Paste your ngrok Authtoken (Enter to skip public link): ").strip()
+            except EOFError:
+                ngrok_token = ""
+
+        if ngrok_token:
+            try:
+                ngrok.set_auth_token(ngrok_token)
+                tunnel = ngrok.connect(PORT, "http", bind_tls=True)
+                public_url = tunnel.public_url
+                if public_url.startswith("http://"):
+                    public_url = "https://" + public_url[len("http://"):]
+                # Ensure the publicly exposed proxy is protected by a PIN.
+                if not PROXY_PIN:
+                    PROXY_PIN = str(__import__("secrets").randbelow(900000) + 100000)
+                print("\\nPUBLIC HTTPS LINK (send this to your colleague):")
+                print(f"{public_url}/proxy-home")
+                print(f"Proxy PIN: {PROXY_PIN}")
+            except Exception as e:
+                print(f"Could not start ngrok tunnel: {e}")
+                print("The local and same-Wi-Fi links may still work.")
+        else:
+            print("No ngrok token entered; public link was not created.")
+    else:
+        print("pyngrok is not installed. Run: pip install pyngrok")
+
     if PROXY_PIN:
         print("PIN protection: ENABLED")
     print("=" * 54)
-    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
+
+    try:
+        app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True, use_reloader=False)
+    except KeyboardInterrupt:
+        print("Server stopped.")
+    finally:
+        if tunnel is not None and ngrok is not None:
+            try:
+                ngrok.disconnect(tunnel.public_url)
+                ngrok.kill()
+            except Exception:
+                pass
