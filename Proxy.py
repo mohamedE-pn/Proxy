@@ -421,24 +421,35 @@ def unrewrite_inbound(text, proxy_origin):
 
 
 def rewrite_css(css_text, current_prefix, real_url=None):
-    def repl_url(m):
-        quote_c = m.group(1) or ""
-        val = m.group(2).strip()
-        if not val or val.startswith(("data:", "blob:", "#", "/p/")):
-            return m.group(0)
-        if val.startswith("//"):
-            val = "https:" + val
-        if val.startswith(("http://", "https://")):
-            mapped = to_proxy_path(val)
-        elif val.startswith("/"):
-            mapped = current_prefix + val
-        elif real_url:
-            mapped = to_proxy_path(urljoin(real_url, val))
-        else:
-            return m.group(0)
-        return f"url({quote_c}{mapped}{quote_c})"
+    """Rewrite CSS url() and @import references against the original stylesheet URL."""
+    def map_css_url(value):
+        value = value.strip().strip("\\"'")
+        if not value or value.startswith(("data:", "blob:", "#", "/p/")):
+            return value
+        if value.startswith("//"):
+            value = "https:" + value
+        if value.startswith(("http://", "https://")):
+            return to_proxy_path(value)
+        if value.startswith("/"):
+            return current_prefix + value
+        return to_proxy_path(urljoin(real_url, value)) if real_url else value
 
-    return re.sub(r'url\(\s*(["\']?)([^)"\']+)\1\s*\)', repl_url, css_text, flags=re.IGNORECASE)
+    css_text = re.sub(
+        r'url\(\s*(["\']?)([^)"\']+)\1\s*\)',
+        lambda m: "url(" + (m.group(1) or "") + map_css_url(m.group(2)) + (m.group(1) or "") + ")",
+        css_text, flags=re.IGNORECASE
+    )
+    css_text = re.sub(
+        r'(@import\s+)(["\'])([^"\']+)\2',
+        lambda m: m.group(1) + m.group(2) + map_css_url(m.group(3)) + m.group(2),
+        css_text, flags=re.IGNORECASE
+    )
+    css_text = re.sub(
+        r'(@import\s+)url\(\s*(["\']?)([^)"\']+)\2\s*\)',
+        lambda m: m.group(1) + "url(" + (m.group(2) or "") + map_css_url(m.group(3)) + (m.group(2) or "") + ")",
+        css_text, flags=re.IGNORECASE
+    )
+    return css_text
 
 
 def rewrite_tag_attrs(fragment, current_prefix, real_url=None):
@@ -499,6 +510,13 @@ def rewrite_tag_attrs(fragment, current_prefix, real_url=None):
         fragment,
         flags=re.IGNORECASE,
     )
+    # Rewrite inline style attributes, not only external stylesheets.
+    block = re.sub(
+        r'\\bstyle\\s*=\\s*(["\\'])(.*?)\\1',
+        lambda m: "style=" + m.group(1) + rewrite_css(m.group(2), current_prefix, real_url) + m.group(1),
+        fragment, flags=re.IGNORECASE | re.DOTALL
+    )
+    fragment = block
     return fragment
 
 
