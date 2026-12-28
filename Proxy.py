@@ -423,7 +423,7 @@ def unrewrite_inbound(text, proxy_origin):
 def rewrite_css(css_text, current_prefix, real_url=None):
     """Rewrite CSS url() and @import references against the original stylesheet URL."""
     def map_css_url(value):
-        value = value.strip().strip("\\"'")
+        value = value.strip().strip("\"'")
         if not value or value.startswith(("data:", "blob:", "#", "/p/")):
             return value
         if value.startswith("//"):
