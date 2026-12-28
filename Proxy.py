@@ -420,7 +420,7 @@ def unrewrite_inbound(text, proxy_origin):
     return text
 
 
-def rewrite_css(css_text, current_prefix):
+def rewrite_css(css_text, current_prefix, real_url=None):
     def repl_url(m):
         quote_c = m.group(1) or ""
         val = m.group(2).strip()
@@ -429,15 +429,19 @@ def rewrite_css(css_text, current_prefix):
         if val.startswith("//"):
             val = "https:" + val
         if val.startswith(("http://", "https://")):
-            return f"url({quote_c}{to_proxy_path(val)}{quote_c})"
-        if val.startswith("/"):
-            return f"url({quote_c}{current_prefix}{val}{quote_c})"
-        return m.group(0)
+            mapped = to_proxy_path(val)
+        elif val.startswith("/"):
+            mapped = current_prefix + val
+        elif real_url:
+            mapped = to_proxy_path(urljoin(real_url, val))
+        else:
+            return m.group(0)
+        return f"url({quote_c}{mapped}{quote_c})"
 
     return re.sub(r'url\(\s*(["\']?)([^)"\']+)\1\s*\)', repl_url, css_text, flags=re.IGNORECASE)
 
 
-def rewrite_tag_attrs(fragment, current_prefix):
+def rewrite_tag_attrs(fragment, current_prefix, real_url=None):
     def map_url_val(val):
         if not val or val.startswith(("/p/", "/proxy-", "/go?", "#", "javascript:", "data:", "blob:", "mailto:", "tel:")):
             return val
@@ -450,6 +454,8 @@ def rewrite_tag_attrs(fragment, current_prefix):
             return to_proxy_path(val)
         if val.startswith("/"):
             return current_prefix + val
+        if real_url:
+            return to_proxy_path(urljoin(real_url, val))
         return val
 
     fragment = re.sub(
@@ -541,10 +547,10 @@ def rewrite_html(html_text, scheme, netloc, real_url, proxy_origin, proxy_host):
         flags=re.IGNORECASE,
     )
 
-    html_text = rewrite_tag_attrs(html_text, current_prefix)
+    html_text = rewrite_tag_attrs(html_text, current_prefix, real_url)
 
     for idx, (open_tag, body, close_tag) in enumerate(scripts):
-        open_tag = rewrite_tag_attrs(open_tag, current_prefix)
+        open_tag = rewrite_tag_attrs(open_tag, current_prefix, real_url)
         if body.strip():
             body = rewrite_js(body, proxy_origin, proxy_host)
         html_text = html_text.replace(
@@ -553,7 +559,7 @@ def rewrite_html(html_text, scheme, netloc, real_url, proxy_origin, proxy_host):
 
     for idx, (open_tag, body, close_tag) in enumerate(styles):
         if body.strip():
-            body = rewrite_css(body, current_prefix)
+            body = rewrite_css(body, current_prefix, real_url)
         html_text = html_text.replace(
             f"__PX_STY_{PLACEHOLDER_SALT}_{idx}__", open_tag + body + close_tag, 1
         )
@@ -1222,7 +1228,7 @@ def handle_proxy_request(scheme, netloc, path):
             text = rewrite_urls_in_text(text, proxy_origin, proxy_host)
             ct = "application/json; charset=utf-8"
         else:
-            text = rewrite_css(text, f"/p/{scheme}/{netloc}")
+            text = rewrite_css(text, f"/p/{scheme}/{netloc}", target_url)
             ct = "text/css; charset=utf-8"
 
         response_headers = [(k, ct if k.lower() == "content-type" else v) for k, v in response_headers]
